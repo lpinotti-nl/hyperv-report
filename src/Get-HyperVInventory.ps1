@@ -1,5 +1,6 @@
 #requires -Version 5.1
 #requires -RunAsAdministrator
+
 <#
 .SYNOPSIS
     Simple RVTools-style inventory of the local Hyper-V host. Writes one CSV per section.
@@ -13,22 +14,38 @@
       Snapshots.csv  Checkpoints and their age
       Switches.csv   Virtual switches
       Volumes.csv    Host volumes (local disks and CSVs) with free space
+      RunInfo.csv    Script version, who ran it, when, duration and totals
       Errors.csv     Anything that failed during collection
+
+    All CSV files are written to a folder and packaged into a zip with the same name,
+    which is the single file to send back.
 
 .PARAMETER OutputPath
     Output folder. Defaults to .\HVInventory_<hostname>_<date>.
+    The zip is created next to it as <OutputPath>.zip.
 
 .EXAMPLE
     .\Get-HyperVInventory.ps1
 
 .EXAMPLE
-    .\Get-HyperVInventory.ps1 -OutputPath D:\Inventory
+    .\Get-HyperVInventory.ps1 -OutputPath D:\Inventory\HV01
+
+.NOTES
+    Version: 1.0.0
+    Read-only: the script does not change any VM or host setting.
 #>
 param(
     [string]$OutputPath = ".\HVInventory_$($env:COMPUTERNAME)_$(Get-Date -Format yyyyMMdd_HHmmss)"
 )
 
 $ErrorActionPreference = 'Stop'
+$ScriptVersion = '1.0.0'
+$startTime = Get-Date
+
+# Use the en-US culture regardless of the server language ('.' as decimal separator),
+# so the comma-separated files are the same on every host
+$originalCulture = [System.Threading.Thread]::CurrentThread.CurrentCulture
+[System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('en-US')
 $hostName = $env:COMPUTERNAME
 
 # One list per CSV file
@@ -45,14 +62,22 @@ $ErrorRows = New-Object System.Collections.Generic.List[object]
 # Helpers
 # ------------------------------------------------------------------------------------
 
-# Bytes -> GB, 2 decimals
+# Bytes -> GB, 2 decimals (empty when the size is unknown)
 function ConvertTo-GB($Bytes) {
-    if ($Bytes) { [math]::Round($Bytes / 1GB, 2) } else { 0 }
+    if ($null -eq $Bytes) { return $null }
+    [math]::Round($Bytes / 1GB, 2)
 }
 
-# Bytes -> MB, no decimals
+# Bytes -> MB, no decimals (empty when the size is unknown)
 function ConvertTo-MB($Bytes) {
-    if ($Bytes) { [math]::Round($Bytes / 1MB, 0) } else { 0 }
+    if ($null -eq $Bytes) { return $null }
+    [math]::Round($Bytes / 1MB, 0)
+}
+
+# Date -> ISO 8601 text, e.g. 2026-12-01 10:30:00 (empty when there is no date)
+function Format-Date($Date) {
+    if (-not $Date) { return $null }
+    ([datetime]$Date).ToString('yyyy-MM-dd HH:mm:ss')
 }
 
 # Prints a warning and records the error for Errors.csv
@@ -79,7 +104,7 @@ function Get-GuestInfo {
     return $result
 }
 
-Write-Host "Collecting $hostName ..." -ForegroundColor Cyan
+Write-Host "Hyper-V Inventory v$ScriptVersion - collecting $hostName ..." -ForegroundColor Cyan
 
 # ------------------------------------------------------------------------------------
 # Host
@@ -105,7 +130,7 @@ $Hosts.Add([pscustomobject]@{
     MemoryFreeGB       = ConvertTo-GB ($os.FreePhysicalMemory * 1KB)
     OS                 = $os.Caption
     OSBuild            = $os.BuildNumber
-    LastBoot           = $os.LastBootUpTime
+    LastBoot           = Format-Date $os.LastBootUpTime
     VMCount            = $vmList.Count
     VMsRunning         = @($vmList | Where-Object State -eq 'Running').Count
     vCPUsAssigned      = ($vmList | Measure-Object ProcessorCount -Sum).Sum
@@ -199,7 +224,7 @@ foreach ($vm in $vmList) {
                 Switch      = $nic.SwitchName
                 MacAddress  = $nic.MacAddress
                 DynamicMac  = $nic.DynamicMacAddressEnabled
-                IPAddresses = ($nic.IPAddresses -join ' ')
+                IPAddresses = (($nic.IPAddresses | Where-Object { $_ -notlike 'fe80*' }) -join ' ')
                 VlanMode    = "$($vlan.OperationMode)"
                 VlanId      = $vlan.AccessVlanId
             })
@@ -213,7 +238,7 @@ foreach ($vm in $vmList) {
                 VM         = $vm.Name
                 Checkpoint = $snap.Name
                 Type       = "$($snap.SnapshotType)"
-                Created    = $snap.CreationTime
+                Created    = Format-Date $snap.CreationTime
                 AgeDays    = [math]::Round(((Get-Date) - $snap.CreationTime).TotalDays, 1)
                 Parent     = $snap.ParentSnapshotName
             })
@@ -251,7 +276,7 @@ foreach ($vm in $vmList) {
             Replication         = "$($vm.ReplicationState)"
             AutoStartAction     = "$($vm.AutomaticStartAction)"
             AutoStopAction      = "$($vm.AutomaticStopAction)"
-            Created             = $vm.CreationTime
+            Created             = Format-Date $vm.CreationTime
             Path                = $vm.Path
             Notes               = ($vm.Notes -replace "\r?\n", ' ')
         })
@@ -265,7 +290,23 @@ foreach ($vm in $vmList) {
 # ------------------------------------------------------------------------------------
 New-Item -ItemType Directory -Path $OutputPath -Force | Out-Null
 
+# Run metadata, so whoever receives the files knows how and when they were produced
+$RunInfo = [pscustomobject]@{
+    ScriptVersion     = $ScriptVersion
+    Host              = $hostName
+    RunBy             = "$env:USERDOMAIN\$env:USERNAME"
+    StartTime         = Format-Date $startTime
+    DurationSec       = [math]::Round(((Get-Date) - $startTime).TotalSeconds, 0)
+    PowerShellVersion = $PSVersionTable.PSVersion.ToString()
+    VMs               = $VMs.Count
+    Disks             = $Disks.Count
+    NICs              = $NICs.Count
+    Snapshots         = $Snapshots.Count
+    Errors            = $ErrorRows.Count
+}
+
 $output = [ordered]@{
+    RunInfo   = @($RunInfo)
     Hosts     = $Hosts
     VMs       = $VMs
     Disks     = $Disks
@@ -284,4 +325,11 @@ foreach ($name in $output.Keys) {
     Write-Host ("{0,-10} {1,5} rows -> {2}" -f $name, $rows.Count, $file)
 }
 
-Write-Host "Done. $($VMs.Count) VMs. Output: $OutputPath" -ForegroundColor Green
+# Package everything into a single zip to send back
+$zipPath = "$($OutputPath.TrimEnd('\', '/')).zip"
+Compress-Archive -Path (Join-Path $OutputPath '*.csv') -DestinationPath $zipPath -Force
+
+Write-Host "Done. $($VMs.Count) VMs, $($ErrorRows.Count) errors." -ForegroundColor Green
+Write-Host "Send this file: $zipPath" -ForegroundColor Green
+
+[System.Threading.Thread]::CurrentThread.CurrentCulture = $originalCulture

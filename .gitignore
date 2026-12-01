@@ -1,0 +1,12 @@
+# Build output
+dist/
+
+# Inventory output (may contain customer data - never commit)
+HVInventory_*/
+HVInventory_*.zip
+
+# Pester / editor artifacts
+testResults.xml
+coverage.xml
+.vscode/
+.DS_Store
